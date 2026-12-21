@@ -1,9 +1,110 @@
-import {createHmac,timingSafeEqual} from "crypto";
-import {NextRequest,NextResponse} from "next/server";
-import {setConnectorAsync} from "@/lib/connectorStore";
-import {connectorCallback} from "@/lib/oauth";
-function equal(a:string,b:string):boolean{const left=Buffer.from(a,"utf8"),right=Buffer.from(b,"utf8");return left.length===right.length&&timingSafeEqual(left,right);}
-function validShop(value:string|null|undefined):string|null{if(!value)return null;const clean=value.trim().toLowerCase().replace(/^https?:\/\//,"").replace(/\/.*$/ ,"").replace(/\.myshopify\.com$/ ,"");return /^[a-z0-9][a-z0-9-]*$/.test(clean)?clean:null;}
-function verifyHmac(url:URL,secret:string):boolean{const hmac=url.searchParams.get("hmac");if(!hmac)return false;const params:string[]=[];url.searchParams.forEach((value,key)=>{if(key!=="hmac"&&key!=="signature")params.push(`${key}=${value}`);});params.sort();return equal(createHmac("sha256",secret).update(params.join("&")).digest("hex"),hmac);}
-async function exchange(shop:string,code:string){const res=await fetch(`https://${shop}.myshopify.com/admin/oauth/access_token`,{method:"POST",headers:{"content-type":"application/x-www-form-urlencoded"},body:new URLSearchParams({client_id:process.env.SHOPIFY_CLIENT_ID||"",client_secret:process.env.SHOPIFY_CLIENT_SECRET||"",code,expiring:"1"}),cache:"no-store"});const json=await res.json().catch(()=>({}));if(!res.ok||!json.access_token)throw new Error("Shopify token exchange failed");return json;}
-export async function GET(req:NextRequest){const url=new URL(req.url);const state=url.searchParams.get("state"),code=url.searchParams.get("code"),error=url.searchParams.get("error");const savedState=req.cookies.get("tentran_shopify_oauth_state")?.value,savedShop=validShop(req.cookies.get("tentran_shopify_oauth_shop")?.value),shop=validShop(url.searchParams.get("shop"));if(error)return NextResponse.redirect(new URL(`/?connector_error=${encodeURIComponent(error)}`,req.url));if(!state||!savedState||!equal(state,savedState)||!code||!savedShop||!shop||savedShop!==shop)return new NextResponse("Invalid Shopify OAuth callback",{status:403});if(!process.env.SHOPIFY_CLIENT_ID||!process.env.SHOPIFY_CLIENT_SECRET)return new NextResponse("Shopify OAuth is not configured on the server",{status:503});if(!verifyHmac(url,process.env.SHOPIFY_CLIENT_SECRET))return new NextResponse("Invalid Shopify callback signature",{status:403});try{const token=await exchange(shop,code);await setConnectorAsync("shopify",{accessToken:String(token.access_token),refreshToken:token.refresh_token?String(token.refresh_token):undefined,expiresAt:token.expires_in?Date.now()+Number(token.expires_in)*1000:undefined,tokenType:token.token_type?String(token.token_type):"Bearer",scope:token.scope?String(token.scope):undefined,connectedAt:Date.now(),meta:`Shopify · ${shop}.myshopify.com`,providerData:{shop,refreshTokenExpiresAt:token.refresh_token_expires_in?String(Date.now()+Number(token.refresh_token_expires_in)*1000):""}});const response=NextResponse.redirect(new URL("/?connected=shopify",req.url));response.cookies.set("tentran_shopify_oauth_state","",{httpOnly:true,sameSite:"lax",secure:process.env.NODE_ENV==="production",path:"/",maxAge:0});response.cookies.set("tentran_shopify_oauth_shop","",{httpOnly:true,sameSite:"lax",secure:process.env.NODE_ENV==="production",path:"/",maxAge:0});return response;}catch{return NextResponse.redirect(new URL("/?connector_error=shopify",req.url));}}
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { NextRequest, NextResponse } from "next/server";
+import { getCurrentUser } from "@/lib/authStore";
+import { setConnectorAsync } from "@/lib/connectorStore";
+
+function safeEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function normalizeShop(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const host = value.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/$/, "");
+  if (!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(host)) return null;
+  return host.slice(0, -".myshopify.com".length);
+}
+
+function validShopifyHmac(url: URL, secret: string): boolean {
+  const supplied = url.searchParams.get("hmac");
+  if (!supplied) return false;
+  const message = [...url.searchParams.entries()]
+    .filter(([key]) => key !== "hmac" && key !== "signature")
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `${key}=${value}`)
+    .join("&");
+  const digest = createHmac("sha256", secret).update(message).digest("hex");
+  return safeEqual(digest, supplied);
+}
+
+export async function GET(request: NextRequest) {
+  if (!(await getCurrentUser())) {
+    return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  }
+
+  const url = new URL(request.url);
+  const state = url.searchParams.get("state");
+  const code = url.searchParams.get("code");
+  const shop = normalizeShop(url.searchParams.get("shop"));
+  const savedState = request.cookies.get("flowos_shopify_oauth_state")?.value;
+  const savedShop = normalizeShop(request.cookies.get("flowos_shopify_oauth_shop")?.value);
+  const clientId = process.env.SHOPIFY_CLIENT_ID;
+  const clientSecret = process.env.SHOPIFY_CLIENT_SECRET;
+
+  if (url.searchParams.has("error")) {
+    return NextResponse.json({ ok: false, error: "shopify_authorization_denied" }, { status: 400 });
+  }
+  if (!state || !savedState || !safeEqual(state, savedState) || !code || !shop || shop !== savedShop) {
+    return NextResponse.json({ ok: false, error: "invalid_oauth_state_or_shop" }, { status: 403 });
+  }
+  if (!clientId || !clientSecret) {
+    return NextResponse.json({ ok: false, error: "shopify_app_not_configured" }, { status: 503 });
+  }
+  if (!validShopifyHmac(url, clientSecret)) {
+    return NextResponse.json({ ok: false, error: "invalid_shopify_callback_signature" }, { status: 403 });
+  }
+
+  const tokenResponse = await fetch(`https://${shop}.myshopify.com/admin/oauth/access_token`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      code,
+      expiring: "1",
+    }),
+    cache: "no-store",
+  });
+  const token = await tokenResponse.json().catch(() => ({}));
+  if (!tokenResponse.ok || typeof token.access_token !== "string") {
+    return NextResponse.json({ ok: false, error: "shopify_token_exchange_failed", providerStatus: tokenResponse.status }, { status: 502 });
+  }
+
+  const connectedAt = Date.now();
+  const refreshTokenExpiresAt = token.refresh_token_expires_in
+    ? connectedAt + Number(token.refresh_token_expires_in) * 1000
+    : undefined;
+
+  await setConnectorAsync("shopify", {
+    accessToken: token.access_token,
+    refreshToken: typeof token.refresh_token === "string" ? token.refresh_token : undefined,
+    expiresAt: token.expires_in ? connectedAt + Number(token.expires_in) * 1000 : undefined,
+    tokenType: typeof token.token_type === "string" ? token.token_type : "Bearer",
+    scope: typeof token.scope === "string" ? token.scope : undefined,
+    connectedAt,
+    meta: `Shopify · ${shop}.myshopify.com`,
+    providerData: {
+      shop,
+      refreshTokenExpiresAt: refreshTokenExpiresAt ? String(refreshTokenExpiresAt) : "",
+    },
+  });
+
+  const response = NextResponse.json({
+    ok: true,
+    connectorId: "shopify",
+    shop: `${shop}.myshopify.com`,
+    grantedScopes: typeof token.scope === "string" ? token.scope.split(",") : [],
+    connectedAt: new Date(connectedAt).toISOString(),
+  });
+  const clearCookie = {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 0,
+  };
+  response.cookies.set("flowos_shopify_oauth_state", "", clearCookie);
+  response.cookies.set("flowos_shopify_oauth_shop", "", clearCookie);
+  return response;
+}
