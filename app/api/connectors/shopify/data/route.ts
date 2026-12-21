@@ -175,21 +175,22 @@ export async function GET(request: NextRequest) {
   try {
     const shop = shopDomain(auth);
     const freshAuth = await refreshAccessToken(shop, auth);
-    const after = params.get("after");
-    const variables = { first: requestedLimit, after };
+    const sharedAfter = params.get("after");
+    const cursorFor = (name: string) => params.get(`after${name[0].toUpperCase()}${name.slice(1)}`) || (resource === name ? sharedAfter : null);
+    const variablesFor = (name: string) => ({ first: requestedLimit, after: cursorFor(name) });
 
     const [products, orders, inventory, locations] = await Promise.all([
       resource === "all" || resource === "products"
-        ? shopifyGraphQL(shop, freshAuth.accessToken, PRODUCTS_QUERY, variables)
+        ? shopifyGraphQL(shop, freshAuth.accessToken, PRODUCTS_QUERY, variablesFor("products"))
         : Promise.resolve(null),
       resource === "all" || resource === "orders"
-        ? shopifyGraphQL(shop, freshAuth.accessToken, ORDERS_QUERY, variables)
+        ? shopifyGraphQL(shop, freshAuth.accessToken, ORDERS_QUERY, variablesFor("orders"))
         : Promise.resolve(null),
       resource === "all" || resource === "inventory"
-        ? shopifyGraphQL(shop, freshAuth.accessToken, INVENTORY_QUERY, variables)
+        ? shopifyGraphQL(shop, freshAuth.accessToken, INVENTORY_QUERY, variablesFor("inventory"))
         : Promise.resolve(null),
       resource === "all" || resource === "locations"
-        ? shopifyGraphQL(shop, freshAuth.accessToken, LOCATIONS_QUERY, variables)
+        ? shopifyGraphQL(shop, freshAuth.accessToken, LOCATIONS_QUERY, variablesFor("locations"))
         : Promise.resolve(null),
     ]);
 
