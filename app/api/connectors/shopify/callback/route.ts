@@ -12,8 +12,8 @@ function safeEqual(left: string, right: string): boolean {
 function normalizeShop(value: string | null | undefined): string | null {
   if (!value) return null;
   const host = value.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/$/, "");
-  if (!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(host)) return null;
-  return host.slice(0, -".myshopify.com".length);
+  const slug = host.endsWith(".myshopify.com") ? host.slice(0, -".myshopify.com".length) : host;
+  return /^[a-z0-9][a-z0-9-]*$/.test(slug) ? slug : null;
 }
 
 function validShopifyHmac(url: URL, secret: string): boolean {
@@ -21,7 +21,7 @@ function validShopifyHmac(url: URL, secret: string): boolean {
   if (!supplied) return false;
   const message = [...url.searchParams.entries()]
     .filter(([key]) => key !== "hmac" && key !== "signature")
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, value]) => `${key}=${value}`)
     .join("&");
   const digest = createHmac("sha256", secret).update(message).digest("hex");
