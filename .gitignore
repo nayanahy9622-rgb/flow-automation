@@ -2,6 +2,7 @@ node_modules/
 .next/
 out/
 .flowos/
+.tentran/
 .env
 .env.local
 .env*.local
