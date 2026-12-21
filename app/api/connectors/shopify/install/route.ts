@@ -1,58 +1,72 @@
-import {createHmac,timingSafeEqual,randomBytes} from "crypto";
-import {NextResponse} from "next/server";
+import { createHmac, timingSafeEqual, randomBytes } from "node:crypto";
+import { NextResponse } from "next/server";
+import { getCurrentUser } from "@/lib/authStore";
 
-function equal(a:string,b:string):boolean{
- const left=Buffer.from(a,"utf8");
- const right=Buffer.from(b,"utf8");
- return left.length===right.length&&timingSafeEqual(left,right);
+const REQUIRED_SCOPES = "read_products,read_orders,read_inventory,read_locations";
+
+function safeEqual(left: string, right: string): boolean {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function validShop(value:string|null):string|null{
- if(!value)return null;
- const clean=value.trim().toLowerCase().replace(/^https?:\/\//,"").replace(/\/.*$/ ,"").replace(/\.myshopify\.com$/ ,"");
- return /^[a-z0-9][a-z0-9-]*$/.test(clean)?clean:null;
+function normalizeShop(value: string | null): string | null {
+  if (!value) return null;
+  const host = value.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/$/, "");
+  if (!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(host)) return null;
+  return host.slice(0, -".myshopify.com".length);
 }
 
-function verifyInstallRequest(url:URL,secret:string):boolean{
- const hmac=url.searchParams.get("hmac");
- if(!hmac)return false;
- const params:string[]=[];
- url.searchParams.forEach((value,key)=>{
-  if(key!=="hmac"&&key!=="signature")params.push(`${key}=${value}`);
- });
- params.sort();
- const digest=createHmac("sha256",secret).update(params.join("&")).digest("hex");
- return equal(digest,hmac);
+function validShopifyHmac(url: URL, secret: string): boolean {
+  const supplied = url.searchParams.get("hmac");
+  if (!supplied) return false;
+  const message = [...url.searchParams.entries()]
+    .filter(([key]) => key !== "hmac" && key !== "signature")
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => `${key}=${value}`)
+    .join("&");
+  const digest = createHmac("sha256", secret).update(message).digest("hex");
+  return safeEqual(digest, supplied);
 }
 
-export async function GET(req:Request){
- const url=new URL(req.url);
- const shop=validShop(url.searchParams.get("shop"));
- const secret=process.env.SHOPIFY_CLIENT_SECRET;
- const clientId=process.env.SHOPIFY_CLIENT_ID;
- const timestamp=Number(url.searchParams.get("timestamp")||0);
+export async function GET(request: Request) {
+  if (!(await getCurrentUser())) {
+    return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  }
 
- if(!shop||!secret||!clientId){
-  return new NextResponse("Shopify installation request is missing required configuration or store information",{status:400});
- }
- if(!timestamp||Math.abs(Math.floor(Date.now()/1000)-timestamp)>600){
-  return new NextResponse("Expired Shopify installation request",{status:400});
- }
- if(!verifyInstallRequest(url,secret)){
-  return new NextResponse("Invalid Shopify installation signature",{status:403});
- }
+  const url = new URL(request.url);
+  const shop = normalizeShop(url.searchParams.get("shop"));
+  const clientId = process.env.SHOPIFY_CLIENT_ID;
+  const clientSecret = process.env.SHOPIFY_CLIENT_SECRET;
+  const timestamp = Number(url.searchParams.get("timestamp") || 0);
 
- const state=randomBytes(32).toString("base64url");
- const callback=new URL("/api/connectors/shopify/callback",url.origin).toString();
- const scopes="read_products,read_orders,read_customers,read_inventory,write_products";
- const authorize=new URL(`https://${shop}.myshopify.com/admin/oauth/authorize`);
- authorize.searchParams.set("client_id",clientId);
- authorize.searchParams.set("scope",scopes);
- authorize.searchParams.set("redirect_uri",callback);
- authorize.searchParams.set("state",state);
+  if (!shop || !clientId || !clientSecret) {
+    return NextResponse.json({ ok: false, error: "invalid_shop_or_missing_shopify_app_credentials" }, { status: 400 });
+  }
+  if (!Number.isFinite(timestamp) || !timestamp || Math.abs(Date.now() / 1000 - timestamp) > 600) {
+    return NextResponse.json({ ok: false, error: "expired_install_request" }, { status: 400 });
+  }
+  if (!validShopifyHmac(url, clientSecret)) {
+    return NextResponse.json({ ok: false, error: "invalid_shopify_install_signature" }, { status: 403 });
+  }
 
- const response=NextResponse.redirect(authorize);
- response.cookies.set("tentran_shopify_oauth_state",state,{httpOnly:true,sameSite:"lax",secure:process.env.NODE_ENV==="production",path:"/",maxAge:600});
- response.cookies.set("tentran_shopify_oauth_shop",shop,{httpOnly:true,sameSite:"lax",secure:process.env.NODE_ENV==="production",path:"/",maxAge:600});
- return response;
+  const state = randomBytes(32).toString("base64url");
+  const callbackUrl = new URL("/api/connectors/shopify/callback", url.origin).toString();
+  const authorizeUrl = new URL(`https://${shop}.myshopify.com/admin/oauth/authorize`);
+  authorizeUrl.searchParams.set("client_id", clientId);
+  authorizeUrl.searchParams.set("scope", REQUIRED_SCOPES);
+  authorizeUrl.searchParams.set("redirect_uri", callbackUrl);
+  authorizeUrl.searchParams.set("state", state);
+
+  const response = NextResponse.redirect(authorizeUrl);
+  const cookieOptions = {
+    httpOnly: true,
+    sameSite: "lax" as const,
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 600,
+  };
+  response.cookies.set("flowos_shopify_oauth_state", state, cookieOptions);
+  response.cookies.set("flowos_shopify_oauth_shop", shop, cookieOptions);
+  return response;
 }
